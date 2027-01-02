@@ -5,9 +5,11 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.Cursor
 import android.provider.CalendarContract
+import android.provider.CalendarContract.Reminders
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.util.TimeZone
@@ -93,6 +95,19 @@ internal class CalendarData(private val context: Context) {
         first
     }
 
+    // 安卓只在设备上处理默认和弹窗提醒，同一分钟的邮件、短信不算。
+    private fun hasReminder(id: String, minutes: Int): Boolean? = resolver.query(
+        Reminders.CONTENT_URI, arrayOf(Reminders.MINUTES, Reminders.METHOD),
+        "${Reminders.EVENT_ID}=?", arrayOf(id.toLong().toString()), null,
+    )?.use { c ->
+        while (c.moveToNext()) {
+            if (c.isNull(0) || c.getInt(0) != minutes || c.isNull(1)) continue
+            val method = c.getInt(1)
+            if (method == Reminders.METHOD_DEFAULT || method == Reminders.METHOD_ALERT) return@use true
+        }
+        false
+    }
+
     fun save(args: JsonObject): JsonObject {
         val f = args.obj("fields")
         val id = args.s("id")
@@ -117,6 +132,8 @@ internal class CalendarData(private val context: Context) {
             } else if (times.start != null) put(CalendarContract.Events.EVENT_TIMEZONE, TimeZone.getDefault().id)
             allDay?.let { put(CalendarContract.Events.ALL_DAY, if (it) 1 else 0) }
         }
+        val minutes = f.s("reminder_minutes")?.toIntOrNull()
+        val hadReminder = if (id != null && minutes != null) hasReminder(id, minutes) else false
         val eventId: String
         if (id == null) {
             if (!values.containsKey(CalendarContract.Events.TITLE) || !values.containsKey(CalendarContract.Events.DTSTART)) {
@@ -130,13 +147,30 @@ internal class CalendarData(private val context: Context) {
             if (values.size() > 0) resolver.update(ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, id.toLong()), values, null, null)
             eventId = id
         }
-        f.s("reminder_minutes")?.toIntOrNull()?.let { minutes ->
-            resolver.insert(CalendarContract.Reminders.CONTENT_URI, ContentValues().apply {
-                put(CalendarContract.Reminders.EVENT_ID, eventId.toLong()); put(CalendarContract.Reminders.MINUTES, minutes)
-                put(CalendarContract.Reminders.METHOD, CalendarContract.Reminders.METHOD_ALERT)
+        if (minutes == null) return readback(before ?: JsonNull, event(eventId) ?: JsonNull) { put("id", eventId) }
+
+        if (hadReminder == false) {
+            resolver.insert(Reminders.CONTENT_URI, ContentValues().apply {
+                put(Reminders.EVENT_ID, eventId.toLong()); put(Reminders.MINUTES, minutes)
+                put(Reminders.METHOD, Reminders.METHOD_ALERT)
             })
         }
-        return readback(before ?: JsonNull, event(eventId) ?: JsonNull) { put("id", eventId) }
+        val after = event(eventId)
+        val present = hasReminder(eventId, minutes)
+        // 只比较两次都能读到的提醒，读不到不能当成新增或删除。
+        val reminder = "reminder_minutes" to JsonPrimitive(minutes)
+        fun snapshot(row: JsonObject?, found: Boolean?) = when {
+            row == null -> JsonNull
+            found == true && hadReminder != null && present != null -> JsonObject(row + reminder)
+            else -> row
+        }
+        val expected = buildJsonObject {
+            after?.forEach { (key, value) -> put(key, value) }
+            put("id", eventId)
+            for (key in listOf("title", "location", "description")) f.s(key)?.let { put(key, it) }
+            put("reminder_minutes", minutes)
+        }
+        return readback(snapshot(before, hadReminder), snapshot(after, present), expected) { put("id", eventId) }
     }
 
     fun delete(args: JsonObject): JsonObject {
