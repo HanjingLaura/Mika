@@ -1,5 +1,7 @@
 package com.wangzan101.mika.chat.ui
 
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -31,7 +33,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.wangzan101.mika.R
 import com.wangzan101.mika.core.frontdesk.DeskStep
 import com.wangzan101.mika.core.frontdesk.DeskTaskPhase
@@ -39,7 +40,6 @@ import com.wangzan101.mika.core.frontdesk.DeskTaskView
 import com.wangzan101.mika.core.frontdesk.deskLine
 import com.wangzan101.mika.core.run.record.RunEvent
 import com.wangzan101.mika.i18n.tr
-import com.wangzan101.mika.ui.components.cardSurface
 import com.wangzan101.mika.ui.theme.MikaIcons
 import com.wangzan101.mika.ui.theme.MikaShapes
 import com.wangzan101.mika.ui.theme.MikaTheme
@@ -60,7 +60,7 @@ internal fun LazyListScope.deskTaskCards(
         item(key) {
             JumpHighlight(highlightKey == key, reduceMotion) {
                 if (view.inProgress) DeskTaskCard(view, key, reduceMotion, vm, onDetail)
-                else TaskDoneRow(view.title, view.state, key) { onDetail(view.taskId) }
+                else TaskDoneRow(view.title, view.state, key, { onDetail(view.taskId) }, doubtful = view.doubtful)
             }
         }
     }
@@ -80,6 +80,8 @@ private fun DeskTaskCard(view: DeskTaskView, key: String, reduceMotion: Boolean,
     TaskCard(
         key, view.taskId, view.title, view.state, line, view.jumpTo?.let { to -> { vm.openConversation(to) } }, view.startedAt, view.actions,
         reduceMotion, onStop = { vm.cancelDeskTask(view.taskId) }, onDetail = { onDetail(view.taskId) },
+        selected = LocalQuestionActions.current?.selected == view.questionKey,
+        label = style.label,
         need = if (needsYou) ({ DeskNeedCard(view, needCardKey(view.taskId), { vm.answerDeskTask(view.taskId, it) }, { vm.cancelDeskTask(view.taskId) }, vm) }) else null,
     )
 }
@@ -93,17 +95,26 @@ private fun DeskTaskCard(view: DeskTaskView, key: String, reduceMotion: Boolean,
 internal fun TaskCard(
     key: String, stateKey: String, title: String, phase: DeskTaskPhase, line: String?, onLine: (() -> Unit)?,
     startedAt: Long?, steps: List<DeskStep>, reduceMotion: Boolean,
-    onStop: () -> Unit, onDetail: (() -> Unit)?, need: (@Composable () -> Unit)?,
+    onStop: () -> Unit, onDetail: (() -> Unit)?, need: (@Composable () -> Unit)?, selected: Boolean = false,
+    passive: Boolean = false, label: String? = null,
 ) {
     val c = MikaTheme.colors
     val waiting = phase == DeskTaskPhase.NeedsYou
-    var expanded by rememberSaveable(stateKey) { mutableStateOf(true) }
-    val now = rememberNow(startedAt != null)
+    var expanded by rememberSaveable(stateKey) { mutableStateOf(false) }
+    val clockStart = taskClockStart(phase, startedAt)
+    val now = rememberNow(clockStart != null)
+    val style = if (passive) DeskPhaseStyle(stringResource(R.string.chat_paused), c.ink2, c.fill, c.ink3)
+        else deskPhaseStyle(phase)
+    val edge = when {
+        selected -> c.accent
+        need != null && !passive -> c.warnSolid.copy(alpha = 0.58f)
+        else -> c.ink.copy(alpha = 0.13f)
+    }
     val shape = MikaShapes.Card
     Column(
         Modifier.fillMaxWidth().padding(bottom = ReplyGap).testTag(key)
-            .cardSurface(c, shape)
-            .then(if (need != null) Modifier.border(1.dp, c.warnSolid, shape) else Modifier)
+            .background(c.surface, shape)
+            .border(if (selected) 2.dp else 1.dp, edge, shape)
             .clip(shape),
     ) {
         Row(
@@ -117,23 +128,38 @@ internal fun TaskCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            StatusDot(phase, reduceMotion)
-            Column(Modifier.weight(1f)) {
-                Text(
-                    title, style = MikaType.BodyStrong.copy(fontSize = 15.sp, lineHeight = 20.sp),
-                    color = c.ink, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(title, Modifier.weight(1f), style = MikaType.BodyStrong, color = c.ink,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Row(
+                        Modifier.widthIn(max = 134.dp).background(if (selected) c.accentSoft else style.bg, MikaShapes.Chip)
+                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        StatusDot(when {
+                            selected -> DeskTaskPhase.Running
+                            passive -> DeskTaskPhase.Queued
+                            else -> phase
+                        }, reduceMotion)
+                        Text(label ?: style.label, style = MikaType.Caption, color = if (waiting && !passive && !selected) c.warn else c.ink)
+                    }
+                }
+                val current = line?.takeIf { it.isNotBlank() } ?: steps.lastOrNull()?.text ?: stringResource(R.string.desk_card_preparing)
+                if (need == null && current != (label ?: style.label) && current != title) Text(
+                    current, Modifier.then(onLine?.let { Modifier.clickable(role = Role.Button, onClick = it) } ?: Modifier),
+                    style = MikaType.Body, color = if (waiting) c.warn else c.ink2, maxLines = 3, overflow = TextOverflow.Ellipsis,
                 )
-                Text(
-                    line ?: steps.lastOrNull()?.text ?: stringResource(R.string.desk_card_preparing),
-                    Modifier.padding(top = 1.dp).then(onLine?.let { Modifier.clickable(role = Role.Button, onClick = it) } ?: Modifier),
-                    // 此刻这一步是任务写的原话(App 名、标题都在),最多折两行
-                    style = TrayText, color = if (waiting) c.warn else c.ink2,
-                    maxLines = 2, overflow = TextOverflow.Ellipsis,
-                )
+                if (steps.isNotEmpty() || clockStart != null) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (steps.isNotEmpty()) {
+                            Text(pluralStringResource(R.plurals.timeline_total_steps, steps.size, steps.size), style = TrayText, color = c.ink2)
+                            Icon(MikaIcons.Chevron, null, Modifier.size(15.dp).rotate(if (expanded) -90f else 90f), tint = c.ink2)
+                        }
+                        clockStart?.let { Text(ChatCopy.clock((now - it).coerceAtLeast(0L)), style = ClockText, color = c.ink2, maxLines = 1) }
+                    }
+                }
             }
-            startedAt?.let { Text(ChatCopy.clock((now - it).coerceAtLeast(0L)), style = ClockText, color = c.ink3, maxLines = 1) }
-            // 有步骤才有东西可展开
-            if (steps.isNotEmpty()) Icon(MikaIcons.Chevron, null, Modifier.size(16.dp).rotate(if (expanded) 90f else -90f), tint = c.ink3)
         }
         if (need != null) {
             Box(Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, bottom = 10.dp)) {
@@ -158,13 +184,13 @@ internal fun TaskCard(
         HorizontalDivider(thickness = 0.5.dp, color = c.hair)
         Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(
-                stringResource(R.string.desk_tray_stop),
-                Modifier.clip(MikaShapes.Pill).clickable(role = Role.Button, onClick = onStop).padding(vertical = 9.dp),
+                stringResource(if (phase == DeskTaskPhase.Queued) R.string.desk_cancel_queue else R.string.desk_need_stop),
+                Modifier.clip(MikaShapes.Pill).clickable(role = Role.Button, onClick = onStop).padding(vertical = 13.dp),
                 style = TrayText, fontWeight = FontWeight.Medium, color = c.ink2,
             )
             if (onDetail != null) Text(
                 stringResource(R.string.desk_card_detail),
-                Modifier.clip(MikaShapes.Pill).clickable(role = Role.Button, onClick = onDetail).padding(vertical = 9.dp),
+                Modifier.clip(MikaShapes.Pill).clickable(role = Role.Button, onClick = onDetail).padding(vertical = 13.dp),
                 style = TrayText, fontWeight = FontWeight.Medium, color = c.ink2,
             )
         }
@@ -173,10 +199,11 @@ internal fun TaskCard(
 
 /** 办完的一件收成灰色一行:✓/✕ 名字 · 结局,右边「查看过程」;步数、用时在过程页里看,长名字也不会把结局挤掉。 */
 @Composable
-internal fun TaskDoneRow(title: String, phase: DeskTaskPhase, key: String, onDetail: (() -> Unit)?) {
+internal fun TaskDoneRow(title: String, phase: DeskTaskPhase, key: String, onDetail: (() -> Unit)?, doubtful: Boolean = false) {
     val c = MikaTheme.colors
-    val style = deskPhaseStyle(phase)
-    val ok = phase == DeskTaskPhase.Done
+    val style = if (doubtful) DeskPhaseStyle(stringResource(R.string.plans_result_pending), c.warn, c.warnSoft, c.warn)
+        else deskPhaseStyle(phase)
+    val ok = phase == DeskTaskPhase.Done && !doubtful
     Row(
         Modifier.fillMaxWidth().padding(start = 2.dp, bottom = ReplyGap - 4.dp).testTag(key)
             .clip(MikaShapes.Chip).then(onDetail?.let { Modifier.clickable(role = Role.Button, onClick = it) } ?: Modifier)
@@ -184,13 +211,18 @@ internal fun TaskDoneRow(title: String, phase: DeskTaskPhase, key: String, onDet
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Box(Modifier.size(18.dp).background(c.fill, CircleShape), contentAlignment = Alignment.Center) {
-            Icon(if (ok) MikaIcons.Check else MikaIcons.Close, null, Modifier.size(11.dp), tint = c.ink2)
+        Box(Modifier.size(22.dp).background(style.bg, CircleShape), contentAlignment = Alignment.Center) {
+            val icon = when {
+                ok -> MikaIcons.Check
+                doubtful || phase == DeskTaskPhase.Failed -> MikaIcons.Exclaim
+                else -> MikaIcons.Stop
+            }
+            Icon(icon, null, Modifier.size(13.dp), tint = style.fg)
         }
         // 名字太长时只截名字,「· 结局」总在
         Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
             Text(title, Modifier.weight(1f, fill = false), style = TrayText, color = c.ink2, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(" · ${style.label}", style = TrayText, color = c.ink2, maxLines = 1)
+            Text(" · ${style.label}", style = TrayText, color = style.fg, maxLines = 1)
         }
         if (onDetail != null) Text(stringResource(R.string.desk_card_detail), style = TrayText, color = c.ink2, maxLines = 1)
     }
